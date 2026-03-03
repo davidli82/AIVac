@@ -2,14 +2,59 @@ import { useState, useEffect } from "react";
 import CoursePlanner from "./CoursePlanner";
 import { processAuditForPlanner } from "../../utils/auditCoursePlanner";
 
-const CoursePlannerContainer = ({ parsedCourseData = { sections: [], metadata: {} } }) => {
-  const [schedule, setSchedule] = useState(
-    Array(4).fill().map(() => ({
+const STORAGE_KEY = "userSchedulesV1";
+
+const createDefaultSchedule = () =>
+  Array(4)
+    .fill()
+    .map(() => ({
       fall: Array(3).fill(null),
       winter: Array(3).fill(null),
       spring: Array(3).fill(null),
-    }))
+    }));
+
+const createScheduleRecord = (name = "Schedule 1") => ({
+  id: `schedule-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+  name,
+  schedule: createDefaultSchedule(),
+  updatedAt: new Date().toISOString(),
+});
+
+const loadSchedulesFromStorage = () => {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY);
+    if (!saved) {
+      return { schedules: [createScheduleRecord()], activeScheduleId: null };
+    }
+
+    const parsed = JSON.parse(saved);
+    const schedules = Array.isArray(parsed?.schedules) ? parsed.schedules : [];
+
+    if (schedules.length === 0) {
+      return { schedules: [createScheduleRecord()], activeScheduleId: null };
+    }
+
+    return {
+      schedules,
+      activeScheduleId: parsed?.activeScheduleId ?? schedules[0].id,
+    };
+  } catch (error) {
+    console.error("Error loading schedules from localStorage:", error);
+    return { schedules: [createScheduleRecord()], activeScheduleId: null };
+  }
+};
+
+const isScheduleEmpty = (schedule) =>
+  schedule.every((year) =>
+    ["fall", "winter", "spring"].every((term) =>
+      year[term].every((course) => course === null)
+    )
   );
+
+const CoursePlannerContainer = ({ parsedCourseData = { sections: [], metadata: {} } }) => {
+  const [schedules, setSchedules] = useState([]);
+  const [activeScheduleId, setActiveScheduleId] = useState(null);
+  const [newScheduleName, setNewScheduleName] = useState("");
 
   const [yearLabels] = useState([
     "2024-2025",
@@ -28,24 +73,64 @@ const CoursePlannerContainer = ({ parsedCourseData = { sections: [], metadata: {
   const [invalidDrop, setInvalidDrop] = useState(false);
   const [loading, setLoading] = useState(false);
 
+  useEffect(() => {
+    const { schedules: initialSchedules, activeScheduleId: storedActiveId } = loadSchedulesFromStorage();
+    setSchedules(initialSchedules);
+    setActiveScheduleId(storedActiveId ?? initialSchedules[0].id);
+  }, []);
+
+  const activeSchedule =
+    schedules.find((savedSchedule) => savedSchedule.id === activeScheduleId) ?? schedules[0] ?? null;
+
+  const schedule = activeSchedule?.schedule ?? createDefaultSchedule();
+
+  const saveSchedules = (nextSchedules, nextActiveScheduleId = activeScheduleId) => {
+    setSchedules(nextSchedules);
+    setActiveScheduleId(nextActiveScheduleId);
+
+    try {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({ schedules: nextSchedules, activeScheduleId: nextActiveScheduleId })
+      );
+    } catch (error) {
+      console.error("Error saving schedules to localStorage:", error);
+      alert("Could not save schedules to browser storage.");
+    }
+  };
+
+  const updateActiveSchedule = (updatedSchedule) => {
+    if (!activeSchedule) return;
+
+    const nextSchedules = schedules.map((savedSchedule) =>
+      savedSchedule.id === activeSchedule.id
+        ? {
+            ...savedSchedule,
+            schedule: updatedSchedule,
+            updatedAt: new Date().toISOString(),
+          }
+        : savedSchedule
+    );
+
+    saveSchedules(nextSchedules, activeSchedule.id);
+  };
+
   // Effect to populate courses from audit data
   useEffect(() => {
-    if (!parsedCourseData.sections || parsedCourseData.sections.length === 0) {
+    if (!activeSchedule || !parsedCourseData.sections || parsedCourseData.sections.length === 0) {
       return; // No audit data to process
     }
 
-    
-    // Create fresh schedule
-    const emptySchedule = Array(4).fill().map(() => ({
-      fall: Array(3).fill(null),
-      winter: Array(3).fill(null),
-      spring: Array(3).fill(null),
-    }));
+    if (!isScheduleEmpty(activeSchedule.schedule)) {
+      return;
+    }
+
+    const emptySchedule = createDefaultSchedule();
 
     // Process audit sections and populate schedule
     const updatedSchedule = processAuditForPlanner(parsedCourseData.sections, emptySchedule);
-    setSchedule(updatedSchedule);
-  }, [parsedCourseData]);
+    updateActiveSchedule(updatedSchedule);
+  }, [parsedCourseData, activeScheduleId, activeSchedule?.id]);
 
   const toggleYearCollapse = (yearIndex) => {
     const newState = [...collapsedYears];
@@ -128,7 +213,7 @@ const CoursePlannerContainer = ({ parsedCourseData = { sections: [], metadata: {
       targetSlot.push(null);
     }
   
-    setSchedule(newSchedule);
+    updateActiveSchedule(newSchedule);
     setPreviewState(null);
   };
   
@@ -159,7 +244,47 @@ const CoursePlannerContainer = ({ parsedCourseData = { sections: [], metadata: {
       newSchedule[yearIndex][term] = trimmed;
     }
   
-    setSchedule(newSchedule);
+    updateActiveSchedule(newSchedule);
+  };
+
+  const handleCreateSchedule = () => {
+    const trimmedName = newScheduleName.trim();
+    const scheduleName = trimmedName || `Schedule ${schedules.length + 1}`;
+    const newSchedule = createScheduleRecord(scheduleName);
+    const nextSchedules = [...schedules, newSchedule];
+    saveSchedules(nextSchedules, newSchedule.id);
+    setNewScheduleName("");
+  };
+
+  const handleSaveCurrentSchedule = () => {
+    if (!activeSchedule) return;
+
+    const nextSchedules = schedules.map((savedSchedule) =>
+      savedSchedule.id === activeSchedule.id
+        ? { ...savedSchedule, schedule, updatedAt: new Date().toISOString() }
+        : savedSchedule
+    );
+
+    saveSchedules(nextSchedules, activeSchedule.id);
+    alert(`Saved "${activeSchedule.name}"`);
+  };
+
+  const handleDeleteSchedule = () => {
+    if (!activeSchedule) return;
+
+    if (!window.confirm(`Delete schedule "${activeSchedule.name}"?`)) {
+      return;
+    }
+
+    const nextSchedules = schedules.filter((savedSchedule) => savedSchedule.id !== activeSchedule.id);
+
+    if (nextSchedules.length === 0) {
+      const fallbackSchedule = createScheduleRecord();
+      saveSchedules([fallbackSchedule], fallbackSchedule.id);
+      return;
+    }
+
+    saveSchedules(nextSchedules, nextSchedules[0].id);
   };
   
   const getSlotClassName = (yearIndex, term, courseIndex) => {
@@ -228,11 +353,53 @@ const CoursePlannerContainer = ({ parsedCourseData = { sections: [], metadata: {
 
   return (
     <div>
-      {/* Button for saving
-      <div className="flex justify-end p-3">
-        <button className="bg-blue-500 text-white">Save</button>
+      <div className="mb-4 p-4 border rounded-lg bg-gray-50">
+        <h3 className="text-sm font-semibold text-gray-700 mb-3">Schedule Manager</h3>
+
+        <div className="flex flex-wrap gap-2 items-center mb-3">
+          <select
+            value={activeScheduleId ?? ""}
+            onChange={(e) => setActiveScheduleId(e.target.value)}
+            className="border rounded px-3 py-2 bg-white"
+          >
+            {schedules.map((savedSchedule) => (
+              <option key={savedSchedule.id} value={savedSchedule.id}>
+                {savedSchedule.name}
+              </option>
+            ))}
+          </select>
+
+          <button
+            onClick={handleSaveCurrentSchedule}
+            className="bg-blue-500 text-white px-3 py-2 rounded hover:bg-blue-600"
+          >
+            Save Current
+          </button>
+
+          <button
+            onClick={handleDeleteSchedule}
+            className="bg-red-500 text-white px-3 py-2 rounded hover:bg-red-600"
+          >
+            Delete Current
+          </button>
+        </div>
+
+        <div className="flex flex-wrap gap-2 items-center">
+          <input
+            type="text"
+            value={newScheduleName}
+            onChange={(e) => setNewScheduleName(e.target.value)}
+            placeholder="New schedule name"
+            className="border rounded px-3 py-2 min-w-[220px]"
+          />
+          <button
+            onClick={handleCreateSchedule}
+            className="bg-green-500 text-white px-3 py-2 rounded hover:bg-green-600"
+          >
+            Create Schedule
+          </button>
+        </div>
       </div>
-      */}
 
       <CoursePlanner
         schedule={schedule}
